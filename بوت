@@ -1,0 +1,122 @@
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+FM_KEY = os.getenv("FREEMODEL_API_KEY", "")
+FM_MODEL = os.getenv("FREEMODEL_MODEL", "")
+FM_URL = os.getenv(
+    "FREEMODEL_API_URL",
+    "https://freemodel.in/v1/chat/completions",
+)
+ALLOWED_IDS = {
+    value.strip()
+    for value in os.getenv("ALLOWED_USER_IDS", "").split(",")
+    if value.strip()
+}
+
+
+def post_json(url, payload, headers=None, timeout=40):
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", **(headers or {})},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(f"HTTP {error.code}") from None
+    except urllib.error.URLError:
+        raise RuntimeError("Network error") from None
+
+
+def telegram(method, payload):
+    result = post_json(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
+        payload,
+    )
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram error in {method}")
+    return result["result"]
+
+
+def send(chat_id, text):
+    text = str(text).strip() or "لم يصل رد نصي."
+    for start in range(0, len(text), 4000):
+        telegram("sendMessage", {
+            "chat_id": chat_id,
+            "text": text[start:start + 4000],
+        })
+
+
+def handle(message):
+    chat = message.get("chat", {})
+    user_id = str(message.get("from", {}).get("id", ""))
+    text = message.get("text", "").strip()
+    chat_id = chat.get("id")
+
+    if chat.get("type") != "private" or not text:
+        return
+
+    if user_id not in ALLOWED_IDS:
+        send(chat_id, "هذا البوت خاص وغير متاح لهذا الحساب.")
+        return
+
+    if text.startswith(("/start", "/help")):
+        send(chat_id, "أرسل سؤالك وسأرسله إلى FreeModel.")
+        return
+
+    if len(text) > 6000:
+        send(chat_id, "الرسالة طويلة جدًا؛ أرسل نصًا أقصر.")
+        return
+
+    telegram("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+
+    try:
+        result = post_json(
+            FM_URL,
+            {
+                "model": FM_MODEL,
+                "messages": [{"role": "user", "content": text}],
+            },
+            {"Authorization": f"Bearer {FM_KEY}"},
+        )
+        answer = result["choices"][0]["message"]["content"]
+        send(chat_id, answer)
+    except (RuntimeError, KeyError, IndexError, TypeError) as error:
+        print(f"Request failed: {error}")
+        send(chat_id, "تعذر الحصول على رد. تحقق من مفتاح FreeModel واسم النموذج.")
+
+
+def main():
+    if not all([BOT_TOKEN, FM_KEY, FM_MODEL, ALLOWED_IDS]):
+        raise RuntimeError(
+            "أضف TELEGRAM_BOT_TOKEN وFREEMODEL_API_KEY و"
+            "FREEMODEL_MODEL وALLOWED_USER_IDS إلى Secrets."
+        )
+
+    offset = None
+    print("Bot is running.")
+
+    while True:
+        payload = {"timeout": 25, "allowed_updates": ["message"]}
+        if offset is not None:
+            payload["offset"] = offset
+
+        try:
+            updates = telegram("getUpdates", payload)
+            for update in updates:
+                offset = update["update_id"] + 1
+                if "message" in update:
+                    handle(update["message"])
+        except (RuntimeError, urllib.error.URLError, TimeoutError) as error:
+            print(f"Polling failed: {error}")
+            time.sleep(3)
+
+
+if __name__ == "__main__":
+    main()
